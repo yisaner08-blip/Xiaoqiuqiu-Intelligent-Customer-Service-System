@@ -1,0 +1,23 @@
+# Web框架
+fastapi>=0.120.0
+uvicorn[standard]>=0.50.0
+pydantic>=2.14.0
+
+# 环境变量
+python-dotenv>=1.0.1
+
+# 大模型SDK
+openai>=3.74.0
+
+# 前端
+streamlit>=1.50.0
+requests>=2.32.0
+
+# 数据处理（Streamlit案例用）
+pandas>=3.0.0
+numpy>=1.24.0
+openpyxl>=3.1.0
+
+# 添加RAG相关
+sentence-transformers>=6.2.0
+torch>=2.0.0
