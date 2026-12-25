@@ -1,12 +1,8 @@
 import json
-import os
 import uuid
 import sys
 from pathlib import Path
 
-# 把项目根目录（Enterprise_Internship）加入搜索路径，
-# 这样无论从哪个目录运行 main.py，都能找到 day03 包
-# 注意：本文件位于 day04/app/，需要上溯 3 级才到项目根
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 import uvicorn
@@ -14,41 +10,45 @@ from config.config import config, DEFAULT_ERROR_CODE
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from day03.core.conversation import ConversationManager
-from day03.services.langchain_serves import LangChainChatService
+from day04.app.core.conversation import ConversationManager
+from day04.app.services.langchain_service import LangChainChatService
+from day04.app.services.rag_service import RagChatService
 
-# 加载 .env
 load_dotenv()
 
-# 创建 FastAPI 应用
 app = FastAPI(
     title="智能客服系统",
-    description="Day03：LangChain + 流式输出 + Streamlit 最小界面",
-    version="3.0.0",
+    description="Day04：RagChatService 知识库检索 + 多轮记忆 + 流式输出",
+    version="4.1.0",
 )
 
-# 读取 DeepSeek 配置
 DEEPSEEK_API_KEY = config.DEEPSEEK_API_KEY
 DEEPSEEK_BASE_URL = config.BASE_URL
 DEEPSEEK_MODEL = config.DEEPSEEK_MODEL
 
-# 对话历史管理器：按 session_id 隔离，最多保留 MAX_HISTORY 轮
 conversation_manager = ConversationManager(max_history=config.MAX_HISTORY)
 
+rag_service = None
 if DEEPSEEK_API_KEY:
-    # LangChain 对话服务：内部负责取历史、调模型、保存历史
-    langchain_service = LangChainChatService(
-        api_key=DEEPSEEK_API_KEY,
-        base_url=DEEPSEEK_BASE_URL,
-        model=DEEPSEEK_MODEL,
-        conversation_manager=conversation_manager,
-    )
+    try:
+        llm_service = LangChainChatService(
+            api_key=DEEPSEEK_API_KEY,
+            base_url=DEEPSEEK_BASE_URL,
+            model=DEEPSEEK_MODEL,
+            conversation_manager=conversation_manager,
+        )
+        rag_service = RagChatService(
+            llm_service=llm_service,
+            conversation_manager=conversation_manager,
+        )
+        print("✅ RagChatService 初始化成功")
+    except Exception as e:
+        print(f"⚠️ RagChatService 初始化失败：{e}")
+        rag_service = None
 else:
-    langchain_service = None
     print("⚠️ 未设置 DEEPSEEK_API_KEY，请在 .env 中配置")
 
 
@@ -57,11 +57,6 @@ class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=1000, description="用户消息")
     session_id: str | None = Field(None, description="会话ID，可选")
     temperature: float = Field(config.DEFAULT_TEMPERATURE, ge=0, le=2, description="温度参数")
-
-
-class ExtractRequest(BaseModel):
-    """结构化抽取请求体"""
-    text: str = Field(..., min_length=1, max_length=1000, description="待抽取文本")
 
 
 def success_response(data=None, msg="success"):
@@ -109,78 +104,78 @@ async def global_exception_handler(request: Request, exc: Exception):
 def root():
     return success_response(data={
         "service": "智能客服系统",
-        "version": "3.0.0",
+        "version": "4.1.0",
+        "rag": rag_service is not None,
         "status": "running",
     })
 
 
 @app.get("/health")
 def health():
-    return success_response(data={"status": "healthy"})
+    return success_response(data={
+        "status": "healthy",
+        "rag_ready": rag_service is not None,
+    })
 
 
 @app.post("/api/chat")
 def chat_api(request: ChatRequest):
     """
-    同步对话接口。
-    路由只负责：取 session_id、调 service、返回统一响应。
-    历史会话由 LangChainChatService 内部的 ConversationManager 维护。
+    RAG 同步对话接口。
+    业务逻辑全部在 RagChatService.rag_chat 里：检索 → 生成 → 存历史。
     """
-    if langchain_service is None:
-        return error_response(500, "LangChain 服务未初始化，请检查 DEEPSEEK_API_KEY")
+    if rag_service is None:
+        return error_response(500, "RAG 服务未初始化，请检查 DEEPSEEK_API_KEY 与知识库目录")
 
-    # 没传 session_id 就自动生成，前端应保存返回值并复用
     session_id = request.session_id or str(uuid.uuid4())
 
     try:
-        # 业务逻辑全部在 service 里
-        reply = langchain_service.chat(
+        reply, sources = rag_service.rag_chat(
             session_id=session_id,
             message=request.message,
             temperature=request.temperature,
         )
         return success_response(data={
             "reply": reply,
+            "sources": sources,
             "session_id": session_id,
         })
     except Exception as e:
-        return error_response(DEFAULT_ERROR_CODE(), f"对话服务异常: {str(e)}")
+        return error_response(DEFAULT_ERROR_CODE(), f"RAG 对话异常: {str(e)}")
 
 
 @app.post("/api/chat/stream")
 def chat_stream(request: ChatRequest):
     """
-    流式对话接口：SSE 逐块返回。
-    chain.stream() 在 LangChainChatService.stream_chat 内部调用。
+    RAG 流式对话接口：SSE 逐块返回。
+    结束标记中携带 sources，前端可展示引用来源。
     """
-    if langchain_service is None:
-        raise HTTPException(status_code=DEFAULT_ERROR_CODE(), detail="LangChain 服务未初始化")
+    if rag_service is None:
+        raise HTTPException(status_code=DEFAULT_ERROR_CODE(), detail="RAG 服务未初始化")
 
     session_id = request.session_id or str(uuid.uuid4())
 
     def generate():
         try:
-            # 逐块拿到字符串
-            for chunk in langchain_service.stream_chat(
+            sources = rag_service.retrieve(request.message)
+
+            for chunk in rag_service.stream_rag_chat(
                 session_id=session_id,
                 message=request.message,
                 temperature=request.temperature,
             ):
-                # SSE 格式：data: {...}\n\n
-                # ensure_ascii=False 避免中文变成 \u5c0f
                 payload = {"content": chunk, "done": False}
                 yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
-            # 结束标记
             done_payload = {
                 "content": "[DONE]",
                 "done": True,
                 "session_id": session_id,
+                "sources": sources,
             }
             yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
 
         except Exception as e:
-            # 流式异常也通过 SSE 返回，前端能显示
             err_payload = {
                 "content": f"❌ 流式对话异常: {str(e)}",
                 "done": True,
@@ -210,9 +205,8 @@ def reset_chat(session_id: str = "default"):
 
 
 if __name__ == "__main__":
-    if langchain_service is None:
-        print("⚠️ 请先在 .env 中配置 DEEPSEEK_API_KEY")
+    if rag_service is None:
+        print("⚠️ RAG 服务未就绪，请检查配置")
     else:
-        print("✅ DeepSeek + LangChain 配置成功")
-        print("🚀 启动：uvicorn day03.main:app --reload")
+        print("🚀 启动：uvicorn day04.app.main:app --reload")
         uvicorn.run(app, host="127.0.0.1", port=8000)

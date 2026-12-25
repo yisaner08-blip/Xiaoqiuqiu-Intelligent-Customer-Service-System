@@ -29,6 +29,17 @@ class Config:
     DEFAULT_TEMPERATURE = float(os.getenv("DEFAULT_TEMPERATURE", 0.7))
 
     # ==========================================
+    # 🆕 RAG 配置（新增）
+    # ==========================================
+    EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL")
+
+    APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    KNOWLEDGE_BASE_DIR = os.getenv("KNOWLEDGE_BASE_DIR", os.path.join(APP_ROOT, "knowledge_base"))
+    CHROMA_DB_DIR = os.getenv("CHROMA_DB_DIR", os.path.join(APP_ROOT, "chroma_db"))
+    RAG_TOP_K = int(os.getenv("RAG_TOP_K", 3))
+
+
+    # ==========================================
     # 验证配置
     # ==========================================
     @classmethod
