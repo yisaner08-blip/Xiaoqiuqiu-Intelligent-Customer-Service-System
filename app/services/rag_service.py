@@ -13,6 +13,7 @@ from day04.app.rag.knowledge_base import KnowledgeBase
 from day04.app.services.langchain_service import LangChainChatService
 from day04.app.core.conversation import ConversationManager
 from day04.app.prompts.prompts import SYSTEM_PROMPT
+from rag import VectorStore
 
 
 class RagChatService:
@@ -23,12 +24,8 @@ class RagChatService:
         self.conversation_manager = conversation_manager
         self.top_k = config.RAG_TOP_K
 
-        print("正在加载知识库（RAG）...")
-        self.embed_model = EmbeddingModel()
-        self.kb = KnowledgeBase()
-        self.kb.load_from_directory()
-        self.kb_embeddings = self.embed_model.encode(self.kb.get_all())
-        print(f"知识库就绪：共 {len(self.kb.documents)} 条")
+        # 直接调用向量数据库 VectorStore
+        self.vector_store = VectorStore(collection_name="knowledge")
 
         self.prompt = ChatPromptTemplate.from_messages([
             ("system", SYSTEM_PROMPT),
@@ -44,15 +41,10 @@ class RagChatService:
         ])
 
     def retrieve(self, query: str) -> list:
-        """从知识库检索最相关的 top_k 条文档"""
-        query_vec = self.embed_model.encode_one(query, is_query=True)
-        docs = self.kb.get_all()
-        scored = [
-            (i, self.embed_model.similarity(query_vec, kb_vec))
-            for i, kb_vec in enumerate(self.kb_embeddings)
-        ]
-        scored.sort(key=lambda x: x[1], reverse=True)
-        return [docs[i] for i, _ in scored[:self.top_k]]
+
+        """直接查 Chroma"""
+        results = self.vector_store.search(query, top_k=self.top_k)
+        return [r["text"] for r in results]
 
     def _chain(self, temperature: float | None = None):
         llm = self.llm_service.llm

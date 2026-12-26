@@ -38,7 +38,6 @@ class Config:
     CHROMA_DB_DIR = os.getenv("CHROMA_DB_DIR", os.path.join(APP_ROOT, "chroma_db"))
     RAG_TOP_K = int(os.getenv("RAG_TOP_K", 3))
 
-
     # ==========================================
     # 验证配置
     # ==========================================

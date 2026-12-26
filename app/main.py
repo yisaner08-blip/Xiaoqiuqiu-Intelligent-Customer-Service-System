@@ -11,11 +11,15 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, Field
 
 from day04.app.core.conversation import ConversationManager
+from day04.app.prompts.prompts import SYSTEM_PROMPT
 from day04.app.services.langchain_service import LangChainChatService
 from day04.app.services.rag_service import RagChatService
+from day04.app.services.web_search_service import WebSearchService
 
 load_dotenv()
 
@@ -31,25 +35,53 @@ DEEPSEEK_MODEL = config.DEEPSEEK_MODEL
 
 conversation_manager = ConversationManager(max_history=config.MAX_HISTORY)
 
+llm_service = None
 rag_service = None
 if DEEPSEEK_API_KEY:
+    llm_service = LangChainChatService(
+        api_key=DEEPSEEK_API_KEY,
+        base_url=DEEPSEEK_BASE_URL,
+        model=DEEPSEEK_MODEL,
+        conversation_manager=conversation_manager,
+    )
     try:
-        llm_service = LangChainChatService(
-            api_key=DEEPSEEK_API_KEY,
-            base_url=DEEPSEEK_BASE_URL,
-            model=DEEPSEEK_MODEL,
-            conversation_manager=conversation_manager,
-        )
         rag_service = RagChatService(
             llm_service=llm_service,
             conversation_manager=conversation_manager,
         )
-        print("✅ RagChatService 初始化成功")
+        print("✅ RagChatService 初始化成功（RAG 模式）")
     except Exception as e:
-        print(f"⚠️ RagChatService 初始化失败：{e}")
-        rag_service = None
+        print(f"⚠️ 知识库加载失败：{e}")
+        print("↪️ 已降级为普通多轮聊天（无知识库检索）")
 else:
     print("⚠️ 未设置 DEEPSEEK_API_KEY，请在 .env 中配置")
+
+
+def current_mode() -> str:
+    """当前服务模式：rag / normal / down"""
+    if rag_service is not None:
+        return "rag"
+    if llm_service is not None:
+        return "normal"
+    return "down"
+
+web_search = WebSearchService()
+
+SEARCH_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", SYSTEM_PROMPT),
+    ("human", """请根据以下【公司知识库】和【联网搜索结果】回答用户问题：
+1. 公司知识库的内容是公司官方权威设定，即使看似不符合现实常理也要如实转述；
+2. 联网搜索结果仅供参考，请注意时效，回答中可以注明信息来自网络；
+3. 两类资料都没有的信息不要编造。
+
+公司知识库：
+{kb_context}
+
+联网搜索结果：
+{web_context}
+
+用户问题：{question}"""),
+])
 
 
 class ChatRequest(BaseModel):
@@ -105,7 +137,7 @@ def root():
     return success_response(data={
         "service": "智能客服系统",
         "version": "4.1.0",
-        "rag": rag_service is not None,
+        "mode": current_mode(),
         "status": "running",
     })
 
@@ -114,56 +146,81 @@ def root():
 def health():
     return success_response(data={
         "status": "healthy",
+        "mode": current_mode(),
         "rag_ready": rag_service is not None,
+        "web_search": True,
     })
 
 
 @app.post("/api/chat")
 def chat_api(request: ChatRequest):
     """
-    RAG 同步对话接口。
-    业务逻辑全部在 RagChatService.rag_chat 里：检索 → 生成 → 存历史。
+    同步对话接口。
+    RAG 可用时走检索模式；知识库加载失败时自动降级为普通多轮聊天。
     """
-    if rag_service is None:
-        return error_response(500, "RAG 服务未初始化，请检查 DEEPSEEK_API_KEY 与知识库目录")
+    if llm_service is None:
+        return error_response(500, "大模型服务未初始化，请检查 DEEPSEEK_API_KEY")
 
     session_id = request.session_id or str(uuid.uuid4())
 
     try:
-        reply, sources = rag_service.rag_chat(
-            session_id=session_id,
-            message=request.message,
-            temperature=request.temperature,
-        )
+        if rag_service is not None:
+            reply, sources = rag_service.rag_chat(
+                session_id=session_id,
+                message=request.message,
+                temperature=request.temperature,
+            )
+            mode = "rag"
+        else:
+            reply = llm_service.chat(
+                session_id=session_id,
+                message=request.message,
+                temperature=request.temperature,
+            )
+            sources = []
+            mode = "normal"
+
         return success_response(data={
             "reply": reply,
             "sources": sources,
+            "mode": mode,
             "session_id": session_id,
         })
     except Exception as e:
-        return error_response(DEFAULT_ERROR_CODE(), f"RAG 对话异常: {str(e)}")
+        return error_response(DEFAULT_ERROR_CODE(), f"对话服务异常: {str(e)}")
 
 
 @app.post("/api/chat/stream")
 def chat_stream(request: ChatRequest):
     """
-    RAG 流式对话接口：SSE 逐块返回。
-    结束标记中携带 sources，前端可展示引用来源。
+    流式对话接口：SSE 逐块返回。
+    RAG 可用时返回引用来源；降级模式下 sources 为空、mode=normal。
     """
-    if rag_service is None:
-        raise HTTPException(status_code=DEFAULT_ERROR_CODE(), detail="RAG 服务未初始化")
+    if llm_service is None:
+        raise HTTPException(status_code=DEFAULT_ERROR_CODE(), detail="大模型服务未初始化")
 
     session_id = request.session_id or str(uuid.uuid4())
 
     def generate():
         try:
-            sources = rag_service.retrieve(request.message)
+            if rag_service is not None:
+                sources = rag_service.retrieve(request.message)
+                stream = rag_service.stream_rag_chat(
+                    session_id=session_id,
+                    message=request.message,
+                    temperature=request.temperature,
+                )
+                mode = "rag"
+            else:
+                sources = []
+                stream = llm_service.stream_chat(
+                    session_id=session_id,
+                    message=request.message,
+                    temperature=request.temperature,
+                )
+                mode = "normal"
 
-            for chunk in rag_service.stream_rag_chat(
-                session_id=session_id,
-                message=request.message,
-                temperature=request.temperature,
-            ):
+            for chunk in stream:
                 payload = {"content": chunk, "done": False}
                 yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
@@ -171,6 +228,7 @@ def chat_stream(request: ChatRequest):
                 "content": "[DONE]",
                 "done": True,
                 "session_id": session_id,
+                "mode": mode,
                 "sources": sources,
             }
             yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
@@ -194,6 +252,45 @@ def chat_stream(request: ChatRequest):
     )
 
 
+@app.post("/api/chat/search")
+def chat_with_web_search(request: ChatRequest):
+    """
+    知识库 + 联网搜索 融合问答接口。
+    流程：检索公司知识库 → Bing 联网搜索 → 合并上下文 → 大模型生成。
+    联网失败时自动退化为纯知识库回答。
+    """
+    if llm_service is None:
+        return error_response(500, "大模型服务未初始化，请检查 DEEPSEEK_API_KEY")
+
+    session_id = request.session_id or str(uuid.uuid4())
+
+    try:
+        kb_sources = rag_service.retrieve(request.message) if rag_service else []
+        web_sources = web_search.search(request.message)
+
+        kb_context = "\n".join(f"- {s}" for s in kb_sources) or "（知识库未检索到相关内容）"
+        web_context = "\n".join(
+            f"- {w['title']}：{w['snippet']}（来源：{w['url']}）" for w in web_sources
+        ) or "（联网搜索无结果）"
+
+        llm = llm_service.llm.bind(temperature=request.temperature)
+        chain = SEARCH_PROMPT | llm | StrOutputParser()
+        reply = chain.invoke({
+            "kb_context": kb_context,
+            "web_context": web_context,
+            "question": request.message,
+        })
+
+        return success_response(data={
+            "reply": reply,
+            "kb_sources": kb_sources,
+            "web_sources": web_sources,
+            "session_id": session_id,
+        })
+    except Exception as e:
+        return error_response(DEFAULT_ERROR_CODE(), f"联网问答异常: {str(e)}")
+
+
 @app.post("/api/chat/reset")
 def reset_chat(session_id: str = "default"):
     """清空指定 session 的对话历史"""
@@ -205,8 +302,10 @@ def reset_chat(session_id: str = "default"):
 
 
 if __name__ == "__main__":
-    if rag_service is None:
-        print("⚠️ RAG 服务未就绪，请检查配置")
+    mode = current_mode()
+    if mode == "down":
+        print("⚠️ 大模型服务未就绪，请检查 DEEPSEEK_API_KEY")
     else:
+        print(f"🚀 当前模式：{mode}（rag=知识库检索 / normal=普通聊天）")
         print("🚀 启动：uvicorn day04.app.main:app --reload")
         uvicorn.run(app, host="127.0.0.1", port=8000)
